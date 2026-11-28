@@ -354,8 +354,8 @@
             </p>
           </div>
           <span id="liveSyncBadge" class="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-gfit-card px-3 py-1.5 text-[11px] font-bold text-slate-300">
-            <span class="h-2 w-2 rounded-full bg-emerald-400 live-dot-pulse"></span>
-            Расписание актуально
+            <span id="liveSyncDot" class="h-2 w-2 rounded-full bg-amber-400 live-dot-pulse"></span>
+            <span id="liveSyncText">Обновляем расписание...</span>
           </span>
         </div>
 
@@ -844,6 +844,10 @@
         },
       ];
 
+      const SPREADSHEET_ID = '1l17N1b2zAJzUZr2YXNFKcgncI3sUetQXdVMDlFK6mFQ';
+      const SHEET_TRAINERS = 'gfit_trainers';
+      const SHEET_SLOTS = 'slots';
+
       function readSharedTrainers() {
         try {
           const raw = localStorage.getItem(SHARED_STATE_KEY);
@@ -855,6 +859,128 @@
       }
 
       let TRAINERS_DATA = readSharedTrainers();
+
+      function parseGvizTable(text) {
+        const match = text.match(/google\.visualization\.Query\.setResponse\(([\s\S]+)\);?\s*$/);
+        if (!match) throw new Error('Некорректный ответ Google Таблицы');
+        const json = JSON.parse(match[1]);
+        const cols = json.table.cols.map((c) => (c.label || c.id || '').trim());
+        return json.table.rows.map((r) => {
+          const obj = {};
+          (r.c || []).forEach((cell, idx) => {
+            const key = cols[idx] || ('col_' + idx);
+            obj[key] = cell ? (cell.f !== undefined && cell.f !== null ? cell.f : cell.v) : '';
+          });
+          return obj;
+        });
+      }
+
+      async function fetchSheet(sheetName) {
+        const url = `https://docs.google.com/spreadsheets/d/${SPREADSHEET_ID}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(sheetName)}`;
+        const res = await fetch(url, { cache: 'no-store' });
+        if (!res.ok) throw new Error('Ошибка загрузки листа ' + sheetName);
+        const txt = await res.text();
+        return parseGvizTable(txt);
+      }
+
+      function toBool(val) {
+        if (typeof val === 'boolean') return val;
+        const s = String(val || '').trim().toLowerCase();
+        return s === 'true' || s === '1' || s === 'да' || s === 'yes';
+      }
+
+      function buildTrainersFromRows(trainerRows, slotRows) {
+        const map = new Map();
+        trainerRows.forEach((r, idx) => {
+          const name = String(r.name || '').trim();
+          if (!name) return;
+          const id = Number(r.id) || (idx + 1);
+          map.set(id, {
+            id,
+            name,
+            hasPersonal: toBool(r.hasPersonal),
+            groupFormat: r.groupFormat ? String(r.groupFormat).trim() : null,
+            role: String(r.role || '').trim(),
+            priceNote: String(r.priceNote || '').trim(),
+            phone: String(r.phone || '').trim(),
+            photo: String(r.photo || '').trim(),
+            bio: String(r.bio || '').trim(),
+            personalSlots: [],
+            groupSlots: [],
+          });
+        });
+
+        slotRows.forEach((s, idx) => {
+          const tid = Number(s.trainerId);
+          const tname = String(s.trainerName || '').trim().toLowerCase();
+          let trainer = map.get(tid);
+          if (!trainer && tname) {
+            for (const item of map.values()) {
+              if (item.name.toLowerCase() === tname) {
+                trainer = item;
+                break;
+              }
+            }
+          }
+          if (!trainer) return;
+
+          const slotObj = {
+            id: String(s.id || ('slot-' + idx)),
+            days: String(s.days || '').trim(),
+            time: String(s.time || '').trim(),
+            booked: Number(s.booked) || 0,
+            capacity: Number(s.capacity) || 1,
+            status: String(s.status || 'open').trim().toLowerCase() === 'busy' ? 'busy' : 'open',
+          };
+
+          if (String(s.type || '').trim().toLowerCase() === 'group') {
+            trainer.groupSlots.push(slotObj);
+          } else {
+            trainer.personalSlots.push(slotObj);
+          }
+        });
+
+        return Array.from(map.values());
+      }
+
+      async function syncTrainersFromGoogleSheets() {
+        const dotEl = document.getElementById('liveSyncDot');
+        const textEl = document.getElementById('liveSyncText');
+        try {
+          const [tRows, sRows] = await Promise.all([
+            fetchSheet(SHEET_TRAINERS),
+            fetchSheet(SHEET_SLOTS),
+          ]);
+          const loaded = buildTrainersFromRows(tRows, sRows);
+          if (loaded.length > 0) {
+            TRAINERS_DATA = loaded;
+            try {
+              localStorage.setItem(SHARED_STATE_KEY, JSON.stringify(loaded));
+            } catch (e) {}
+            renderAllTrainerSections();
+            if (!whatsappBookingModal.classList.contains('hidden')) {
+              const currentService = bookingServiceSelect.value;
+              fillBookingSelect(currentService, {
+                phone: activeRecipientPhone,
+                recipientLabel: activeRecipientLabel,
+              });
+            }
+            if (selectedTrainer && !trainerBioModal.classList.contains('hidden')) {
+              const refreshed = TRAINERS_DATA.find((t) => t.id === selectedTrainer.id || t.name === selectedTrainer.name);
+              if (refreshed) {
+                selectedTrainer = refreshed;
+                renderTrainerModalSlots();
+              }
+            }
+          }
+          if (dotEl) dotEl.className = 'h-2 w-2 rounded-full bg-emerald-400 live-dot-pulse';
+          if (textEl) textEl.textContent = 'Расписание актуально (онлайн)';
+        } catch (err) {
+          console.warn('Не удалось загрузить Google Таблицу, показаны сохранённые данные:', err);
+          if (dotEl) dotEl.className = 'h-2 w-2 rounded-full bg-emerald-400 live-dot-pulse';
+          if (textEl) textEl.textContent = 'Расписание актуально';
+        }
+      }
 
       const PRICE_CATEGORIES = {
         gym: [
@@ -1223,15 +1349,23 @@
             : 'Фитнес (групповые)'
           : 'Персональные тренировки';
 
-        const priceBadge = isGroup
-          ? trainer.groupFormat === 'Сайкл'
-            ? 'Сайкл'
-            : trainer.name === 'Гульнур'
-              ? '23 000 ₸'
-              : '18 000 ₸'
-          : trainer.name === 'Гульнур'
-            ? '50 000 ₸'
-            : '35 000 ₸';
+        function extractDynamicPriceBadge(tr, groupMode) {
+          const note = String(tr.priceNote || '');
+          if (groupMode) {
+            if (tr.groupFormat === 'Сайкл') {
+              const mCycle = note.match(/Сайкл[^:]*:\s*([\d\s]+₸)/i);
+              return mCycle ? mCycle[1].trim() : 'Сайкл';
+            }
+            const mFit = note.match(/Фитнес[^:]*:\s*([\d\s]+₸)/i);
+            if (mFit) return mFit[1].trim();
+            return tr.name === 'Гульнур' ? '23 000 ₸' : '18 000 ₸';
+          } else {
+            const mPers = note.match(/Персоналка[^:]*:\s*([\d\s]+₸)/i);
+            if (mPers) return mPers[1].trim();
+            return tr.name === 'Гульнур' ? '50 000 ₸' : '35 000 ₸';
+          }
+        }
+        const priceBadge = extractDynamicPriceBadge(trainer, isGroup);
 
         const card = document.createElement('article');
         card.style.animationDelay = `${Math.min(index * 45, 360)}ms`;
@@ -1881,6 +2015,7 @@
       renderScheduleDays();
       renderScheduleCards();
       setActiveHubTab('prices', false);
+      syncTrainersFromGoogleSheets();
     })();
   </script>
 </body>
